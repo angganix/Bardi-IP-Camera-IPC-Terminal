@@ -3,12 +3,22 @@
 Catatan state teknis hasil forensik `https://ipc.bardi.co.id/playback` dan test perekaman 2K (`2560x1440` HEVC) via WebRTC DataChannel.
 
 ## 1. Status Saat Ini (Working)
-- Script: `recorder.js` (Node.js + `puppeteer-core` + `ffmpeg`).
+- Script: `recorder.js` (Node.js + `puppeteer-core` + `mp4-muxer` + `ffmpeg`).
 - Mode headless pakai profile tersimpan di `.chrome-profile/` (sudah login akun Bardi Smart Home).
-- Berhasil rekam **2 kamera sekaligus** (`Pos Depan` & `Pos Belakang`):
-  - `cam0`: `hevc` (`hvc1`), `2560x1440`, `3.01 MB`, `4811` paket RTP
-  - `cam1`: `hevc` (`hvc1`), `2560x1440`, `3.25 MB`, `4590` paket RTP
-- Tanpa re-encode: raw RTP H.265 di-depacketize (RFC 7798) ke Annex-B `.hevc`, lalu remux `ffmpeg -c:v copy -tag:v hvc1` ke `.mp4`.
+- Satu proses recorder per kamera (`BARDI_CAM_INDEX`, `BARDI_CAM_ID_OFFSET`, `BARDI_PROFILE_DIR`) supaya offer MQTT tidak saling tabrak.
+- Pipeline:
+  - Paket RTP H.265 (RFC 7798) di-depacketize di Node.js; listener biner milik page diblokir agar decoder WASM 2K tidak bikin backpressure.
+  - DataChannel `fmp4Stream` dipaksa **reliable ordered** (tanpa `maxRetransmits`) untuk mencegah packet loss saat burst keyframe.
+  - Deteksi sequence gap / FU putus: frame rusak dibuang dan tunggu keyframe berikutnya.
+  - Remux MP4 langsung via `mp4-muxer` (tanpa re-encode video) memakai timestamp RTP asli (`90 kHz`), jadi durasi & gerakan sesuai stream.
+  - Audio RTP SSRC 1 (`PCM signed 16-bit little-endian`, 8 kHz mono) di-encode AAC-LC 16 kHz mono 48 kbps, lalu di-mux sinkron dengan video (anchor arrival + trim ke timeline video).
+  - Rotasi segmen 5 menit di mode loop + auto-cleanup 288 file (24 jam).
+  - Watchdog reload 18 detik: saat startup MQTT flaky maupun saat stream aktif macet (mode loop).
+- Hasil test 5 menit paralel (`Pos Depan` & `Pos Belakang`, 23 Des 2026):
+  - `recordings/bardi_cam0_2k_2026-12-23T09-13-35.mp4`: 28 MB, HEVC `hvc1` 2560x1440, 5671 frame, 287.45 dtk, audio AAC 16 kHz mono; decode video+audio bersih (`rc=0`, tanpa error codec).
+  - `recordings/bardi_cam1_2k_2026-12-23T09-13-29.mp4`: 33 MB, HEVC `hvc1` 2560x1440, 5870 frame, 299.32 dtk, audio AAC 16 kHz mono; decode video+audio bersih (`rc=0`, tanpa error codec).
+  - Log: `lostVideo=0`, `lostAudio=0`, `droppedFrames=0`; audio terdeteksi (mean sekitar -32 s/d -35 dB).
+- Catatan: error `non monotonically increasing dts to muxer` saat decode ke `-f null -` berasal dari timebase muxer null ffmpeg, bukan error codec. Uji validasi pakai `-map 0:v:0 -f rawvideo -pix_fmt gray -y /dev/null`.
 
 ## 2. Temuan Forensik (`ipc.bardi.co.id/playback`)
 - Stack web: Next.js SPA (`appId: security-wisdom`, region `us`).
@@ -26,42 +36,110 @@ Catatan state teknis hasil forensik `https://ipc.bardi.co.id/playback` dan test 
 - Format isi DataChannel `fmp4Stream`:
   - Awal koneksi: JSON string `{"type":"recv","msg":"..."}` berisi info SSRC video/audio.
   - Selanjutnya: **paket RTP H.265 (RFC 7798)** biner mentah (Single NAL, AP type 48, FU type 49).
+  - Audio: RTP SSRC 1, payload 640 byte = 320 sample PCM16LE 8 kHz mono per paket (40 ms).
+  - Video: SSRC 0, clock 90 kHz, IDR tiap ~3 detik, payload HEVC difragmentasi FU.
 
-## 3. Masalah Stabilitas & Lag (Yang Harus Diperbaiki)
-1. **Video tampak lag / durasi salah (~106s–111s untuk rekaman 60s)**
-   - Penyebab utama: remux saat ini pakai `-r 15` statis untuk raw Annex-B `.hevc`, padahal fps asli kamera berubah-ubah (terutama malam hari, atau ada packet loss).
-   - Akibat: timestamp frame melebar (slow-mo / patah-patah).
-2. **Audio belum ikut direkam**
-   - Saat ini paket selain `vSsrc` (termasuk audio SSRC) dibuang.
-3. **Urutan & kehilangan paket RTP belum ditangani**
-   - DataChannel `fmp4Stream` dibuat dengan `{ maxRetransmits: 5 }`. Paket bisa datang out-of-order atau hilang.
-   - `createHevcRtpDepacketizer` belum pakai jitter/reorder buffer berdasarkan RTP `sequence number` (bytes 2–3).
-   - Belum mendeteksi `sequence gap` saat merakit FU (Fragmentation Unit type 49), jadi potongan frame rusak bisa tetap ditulis ke file.
-4. **Auto-reconnect / Watchdog 24x7 belum aktif**
-   - Belum ada mekanisme deteksi stream mati (`packets` tidak bertambah / `PC state: disconnected|failed`) dan reload/reconnect otomatis.
-   - `recorder.js` juga belum menutup/meremux segmen secara non-blocking saat rotasi file tiap 5 menit di mode loop.
+## 3. Masalah Lama & Penyelesaiannya
+1. **Video lag / looping / durasi salah (~106–111 dtk untuk rekaman 60 dtk)**
+   - Penyebab: remux lama pakai `ffmpeg -r 15` statis; jumlah frame aktual tidak cocok dengan 15 fps.
+   - Fix: mux MP4 dengan timestamp RTP asli (`mp4-muxer`), tanpa `-r 15`.
+2. **Audio tidak ada / masuk ke depacketizer video**
+   - Penyebab: SSRC video = 0 dianggap falsy sehingga paket audio SSRC 1 ikut terproses sebagai video.
+   - Fix: routing SSRC video/audio eksplisit; audio PCM16LE → AAC 16 kHz mono; sinkron via anchor arrival dan trim/pad ke durasi video.
+3. **Corrupt / glitch akibat packet loss, FU tidak lengkap, reorder**
+   - Penyebab: DataChannel `{ maxRetransmits: 5 }`, tanpa tracking sequence/FU.
+   - Fix: DataChannel reliable ordered, tracking sequence gap, buang frame/FU rusak sampai keyframe berikutnya.
+4. **Stream berhenti setelah beberapa detik**
+   - Penyebab: decoder WASM 2K di page mengalami backpressure SCTP.
+   - Fix: listener biner page difilter; pesan teks `codec`/`recv` tetap diteruskan.
+5. **MQTT flaky / stream macet**
+   - Fix: watchdog reload 18 detik saat startup; di mode loop juga reload + flush segmen parsial bila RTP berhenti 18 detik.
+6. **Segmen 24x7 belum rapi**
+   - Fix: rotasi per 5 menit di keyframe, cleanup otomatis 288 segmen, flush saat SIGINT/SIGTERM.
 
-## 4. Rencana Perbaikan Berikutnya
-- [ ] Baca **RTP header** (`seqNum` uint16 BE offset 2, `timestamp` uint32 BE offset 4, `marker` bit offset 1) di `recorder.js`.
-- [ ] Tambahkan **reorder buffer** singkat berbasis `seqNum` (wrap-around 65535) dan buang FU tidak lengkap jika ada gap sequence.
-- [ ] Hitung durasi & FPS asli dari delta `timestamp` (`clock = 90000 Hz`), atau mux langsung lewat `ffmpeg`/MKV dengan timestamp real (bukan `-r 15` hardcode).
-- [ ] Tambahkan dukungan **audio track** (mux audio SSRC dari JSON `recv`).
-- [ ] Pisahkan fungsi remux per segmen di mode loop 24x7 (non-blocking) + auto-cleanup kapasitas disk.
-- [ ] Tambahkan **watchdog** reconnect per kamera & auto-restart jika Chrome crash atau sesi login expired.
-- [ ] Evaluasi migrasi ke **client standalone tanpa Chromium** (HTTP config + MQTT WSS + WebRTC `werift`/`aiortc`) untuk menurunkan pemakaian RAM 24x7.
+## 4. Rencana / Sisa Pekerjaan
+- [x] Baca RTP header (`seq`, `timestamp`, `SSRC`, marker/extension/padding).
+- [x] Tracking sequence gap + buang FU tidak lengkap / frame rusak.
+- [x] Mux MP4 dengan timestamp RTP asli (bukan fps statis).
+- [x] Rekam & mux audio AAC dari SSRC audio.
+- [x] Pisahkan remux per segmen + cleanup disk.
+- [x] Watchdog reconnect startup & stall.
+- [x] Bot Telegram `supervisor.js` (`/start`, `/stop`, `/status`, `/qr`, `/help`) + spawn 1 proses per kamera.
+- [x] QR login otomatis dikirim ke Telegram saat session logout (`sendPhoto`), refresh berkala + tombol `/qr`.
+- [x] Keep-alive session berkala via fetch in-page (`/api/common/user/info`, `/playback`; `fast-sid` diperpanjang, `s-sid` fixed ~72 jam jadi QR fallback tetap ada).
+- [x] Upload segmen selesai via `rclone moveto` (move, bukan copy) per kamera + retry + cron retry file lokal tertunda.
+- [x] Retensi storage remote (`retention.js`): cek total per remote; jika > high-water (default 14 GB) hapus file terlama sampai <= target (default 12 GB, setara hapus ~3 GB).
+- [x] Cron host terpasang: uploader tiap 5 menit, retensi tiap 15 menit.
+- [x] `ecosystem.config.js` untuk PM2 (`bardi-recorder` -> `supervisor.js`).
+- [ ] Opsional: evaluasi client standalone tanpa Chromium (HTTP config + MQTT WSS + WebRTC `werift`/`aiortc`) untuk menurunkan RAM 24x7.
 
-## 5. Perintah Cepat
-Test 60 detik (headless):
+## 5. Fitur Operasional (Bot Telegram, rclone, Retensi)
+### File baru
+- `config.js` — loader `.env` tanpa override env existing + helper boolean/number/daftar kamera.
+- `telegram.js` — `sendMessage`, `sendPhoto`, long-poll `getUpdates`.
+- `supervisor.js` — satu proses induk: polling bot Telegram + fork 1 `recorder.js` per kamera, auto-restart, kirim QR, command `/start`, `/stop`, `/status`, `/qr`, `/help`.
+- `uploader.js` — upload segmen selesai via `rclone moveto` (move/hapus lokal setelah sukses), retry, fallback file tetap lokal; CLI untuk retry file tertunda.
+- `retention.js` — retensi per remote: jika total > `STORAGE_HIGH_WATER_GB` (default 14) hapus file terlama sampai <= `STORAGE_TARGET_GB` (default 12); mendukung `--dry-run`, `--json`.
+- `ecosystem.config.js` — konfigurasi PM2 `bardi-recorder` (auto restart).
+- `.env.example` — template konfigurasi; salin ke `.env` lalu isi token/chat/remote.
+
+### Profile per kamera
+- 1 kamera: pakai `.chrome-profile`.
+- >1 kamera: otomatis copy `.chrome-profile` ke `.profiles/cam0`, `.profiles/cam1`, ... saat pertama start (`.chrome-profile` tidak dihapus/diubah).
+- Profile bisa di-override via `BARDI_CAM0_PROFILE`, `BARDI_CAM1_PROFILE`, dst.
+
+### Setup sekali
+1. Isi `TELEGRAM_BOT_TOKEN` dan `TELEGRAM_CHAT_ID` di `.env` (kirim pesan ke bot saat `TELEGRAM_CHAT_ID` kosong untuk melihat chat id di log).
+2. Buat remote rclone MEGA: `rclone config` (mis. remote `mega-cam0`, `mega-cam1`), lalu isi `RCLONE_REMOTE_CAM0=mega-cam0:bardi/cam0` dan `RCLONE_REMOTE_CAM1=mega-cam1:bardi/cam1` di `.env`.
+3. Jalankan supervisor via PM2:
 ```bash
-node recorder.js --headless --test --duration 60
+pm2 start ecosystem.config.js
+pm2 save
+pm2 logs bardi-recorder
+```
+4. Cron retry upload + retensi sudah terpasang di crontab root (tiap 5 menit dan 15 menit); log di `logs/uploader.log` dan `logs/retention.log`.
+
+### Catatan MEGA / playback
+- Upload rclone biasa (`moveto`) tidak menghasilkan public link/streaming URL. Video tetap bisa diputar lewat aplikasi/web MEGA.
+- Web app custom butuh public link (`rclone link`) atau MEGA SDK/proxy streaming; tidak bisa dari URL rclone upload biasa.
+- Retensi default: total >14 GB → hapus file terlama sampai <=12 GB (sekitar 3 GB). Ambang bisa diatur di `.env`.
+
+## 5.1 State Deploy Saat Ini (23 Des 2026)
+- Kode lengkap; `rclone v1.60.1` terinstall; cron aktif (`uploader.js` tiap 5 menit, `retention.js` tiap 15 menit).
+- `.env` lokal ada tapi belum diisi token/chat/remote; `.env` di-ignore git.
+- Remote MEGA belum dibuat; PM2 belum dijalankan (nunggu `.env` lengkap).
+- `recordings/` saat ini 2 file final 5 menit: cam0 28 MB, cam1 33 MB.
+- Tidak ada proses recorder/Chrome/mock yang nyangkut.
+- `.chrome-profile` login valid tetap utuh; `.profiles/` belum dibuat (auto saat supervisor start >1 kamera).
+
+## 6. Perintah Cepat
+Test 60 detik satu kamera (headless):
+```bash
+BARDI_CAM_INDEX=0 node recorder.js --headless --test --duration 60
 ```
 
-Loop recording 24x7 (segmen 5 menit, simpan 288 segmen = 24 jam):
+Test paralel dua kamera (butuh copy profile agar Chrome tidak bentrok):
 ```bash
-node recorder.js --headless
+cp -a .chrome-profile /tmp/bardi-profile-cam0
+cp -a .chrome-profile /tmp/bardi-profile-cam1
+rm -f /tmp/bardi-profile-cam*/Singleton* /tmp/bardi-profile-cam*/.com.google.Chrome*
+BARDI_CAM_INDEX=0 BARDI_CAM_ID_OFFSET=0 BARDI_PROFILE_DIR=/tmp/bardi-profile-cam0 \
+  node recorder.js --headless --test --duration 300 &
+BARDI_CAM_INDEX=1 BARDI_CAM_ID_OFFSET=1 BARDI_PROFILE_DIR=/tmp/bardi-profile-cam1 \
+  node recorder.js --headless --test --duration 300 &
+wait
 ```
 
-Cek hasil video:
+Loop recording 24x7 satu proses per kamera (segmen 5 menit, simpan 288 segmen = 24 jam):
 ```bash
-ffprobe -v error -show_entries stream=codec_name,width,height,r_frame_rate -show_entries format=duration,size -of default=noprint_wrappers=1 recordings/bardi_cam0_2k_*.mp4
+BARDI_CAM_INDEX=0 BARDI_CAM_ID_OFFSET=0 node recorder.js --headless
+BARDI_CAM_INDEX=1 BARDI_CAM_ID_OFFSET=1 BARDI_PROFILE_DIR=/tmp/bardi-profile-cam1 node recorder.js --headless
+```
+(Catatan: untuk dua kamera paralel, masing-masing tetap perlu `BARDI_PROFILE_DIR` berbeda; `.chrome-profile` dipakai salah satu saja.)
+
+Cek hasil video + validasi decode:
+```bash
+ffprobe -v error -show_entries stream=index,codec_name,codec_tag_string,width,height,sample_rate,channels,nb_frames,duration -show_entries format=duration,size -of default=noprint_wrappers=1 recordings/bardi_cam0_2k_*.mp4
+ffmpeg -v error -i recordings/bardi_cam0_2k_*.mp4 -map 0:v:0 -f rawvideo -pix_fmt gray -y /dev/null
+ffmpeg -v error -i recordings/bardi_cam0_2k_*.mp4 -map 0:a:0 -f s16le -y /dev/null
 ```

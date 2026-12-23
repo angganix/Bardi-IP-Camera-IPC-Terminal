@@ -1,6 +1,8 @@
 node_modules/
 .chrome-profile/
+.profiles/
 recordings/
+logs/
 *.mp4
 *.webm
 *.hevc

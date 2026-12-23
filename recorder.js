@@ -29,6 +29,8 @@ const durationSec = durationArgIdx !== -1 ? parseInt(args[durationArgIdx + 1], 1
 const segmentSec = Math.min(300, Math.max(5, envNumber("RECORD_SEGMENT_SEC", 300))); // max 5 menit
 const MIN_SEGMENT_SEC = Math.max(0, envNumber("MIN_SEGMENT_SEC", segmentSec));
 const RTP_WATCHDOG_MS = Math.max(20000, envNumber("RTP_WATCHDOG_SEC", 30) * 1000);
+const RECONNECT_DEBOUNCE_MS = Math.max(0, envNumber("RECONNECT_DEBOUNCE_SEC", 2) * 1000);
+const RECONNECT_GRACE_MS = Math.max(0, envNumber("RECONNECT_GRACE_SEC", 25) * 1000);
 const maxSegments = envNumber("MAX_LOCAL_SEGMENTS", 288);
 const ENABLE_UPLOAD = envBool("ENABLE_RCLONE_UPLOAD", true) && (!isTest || envBool("UPLOAD_IN_TEST", false));
 const ENABLE_QR = envBool("BARDI_ENABLE_TELEGRAM_QR", true);
@@ -118,6 +120,38 @@ function metaPathFor(localPath) {
   return path.join(path.dirname(localPath), `.${path.basename(localPath)}.json`);
 }
 
+// Write a segment to a per-process temp file, then atomically claim a unique
+// final name with linkSync (fails with EEXIST if another camera already used
+// the same second). Prevents two cameras clobbering the same .part/.mp4.
+function claimSegmentFile(dayDir, stamp, camId, buffer) {
+  const base = stamp.fileName.replace(/\.mp4$/i, "");
+  const tmpPath = path.join(dayDir, `.${base}.${camId}.${process.pid}.part`);
+  fs.writeFileSync(tmpPath, buffer);
+  let lastErr = null;
+  for (let n = 0; n <= 50; n++) {
+    const name = n === 0 ? stamp.fileName : `${base}-${camId}${n === 1 ? "" : `-${n}`}.mp4`;
+    const outPath = path.join(dayDir, name);
+    try {
+      fs.linkSync(tmpPath, outPath);
+      fs.unlinkSync(tmpPath);
+      return outPath;
+    } catch (e) {
+      lastErr = e;
+      if (e.code === "EEXIST") continue;
+      try {
+        if (fs.existsSync(outPath)) continue;
+        fs.renameSync(tmpPath, outPath);
+        return outPath;
+      } catch (e2) {
+        lastErr = e2;
+        break;
+      }
+    }
+  }
+  try { fs.unlinkSync(tmpPath); } catch (_) {}
+  throw lastErr || new Error("gagal menentukan nama file segmen unik");
+}
+
 function walkFiles(dir, out = []) {
   if (!fs.existsSync(dir)) return out;
   for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
@@ -141,6 +175,14 @@ function removeEmptySubdirs(dir) {
 }
 
 function cleanupOldSegments(dir, keepCount) {
+  const now = Date.now();
+  for (const f of walkFiles(dir)) {
+    if (f.endsWith(".part")) {
+      try {
+        if (now - fs.statSync(f).mtimeMs > 60 * 60 * 1000) fs.unlinkSync(f);
+      } catch (_) {}
+    }
+  }
   const files = walkFiles(dir)
     .filter((f) => f.endsWith(".mp4") || f.endsWith(".hevc"))
     .map((f) => ({ path: f, name: path.relative(dir, f), mtime: fs.statSync(f).mtimeMs }))
@@ -732,14 +774,13 @@ function createCamRecorder(camId) {
       muxer.finalize();
       const dayDir = path.join(OUT_DIR, stamp.dateDir);
       fs.mkdirSync(dayDir, { recursive: true });
-      let outPath = path.join(dayDir, stamp.fileName);
-      if (fs.existsSync(outPath)) {
-        const base = stamp.fileName.replace(/\.mp4$/i, "");
-        outPath = path.join(dayDir, `${base}-${camId}.mp4`);
+      let outPath;
+      try {
+        outPath = claimSegmentFile(dayDir, stamp, camId, Buffer.from(target.buffer));
+      } catch (e) {
+        console.log(`[mux:${camId}] gagal menulis segmen: ${e.message}`);
+        return null;
       }
-      const tmpPath = `${outPath}.part`;
-      fs.writeFileSync(tmpPath, Buffer.from(target.buffer));
-      fs.renameSync(tmpPath, outPath);
       try {
         fs.writeFileSync(
           metaPathFor(outPath),
@@ -825,10 +866,9 @@ function createCamRecorder(camId) {
       finishFrame();
       flushSegment();
     },
-    onStreamStall(gapMs = 0) {
+    onStreamStall() {
       // Keep the current segment buffer across page reload/reconnect so the
       // segment still reaches its full length instead of emitting a tiny file.
-      stallGapsMs += Math.max(0, Number(gapMs) || 0);
       curFrame = null;
       fu = null;
       pendingParams = [];
@@ -837,6 +877,9 @@ function createCamRecorder(camId) {
       audioSeq = null;
       resyncNextFrame = true;
       resyncAudio = true;
+    },
+    addGapMs(gapMs = 0) {
+      stallGapsMs += Math.max(0, Number(gapMs) || 0);
     },
   };
 }
@@ -866,6 +909,9 @@ function createCamRecorder(camId) {
   let stopping = false;
   let lastRtpAt = Date.now();
   let lastReloadAt = Date.now();
+  let lastReloadDoneAt = 0;
+  let stallStartedAt = null;
+  let reconnectTimer = null;
   let reloading = false;
   let authRequired = false;
   let authChecking = false;
@@ -914,6 +960,11 @@ function createCamRecorder(camId) {
   }
 
   function flushAndClearRecorders(reason) {
+    stallStartedAt = null;
+    if (reconnectTimer) {
+      clearTimeout(reconnectTimer);
+      reconnectTimer = null;
+    }
     for (const [camId, rec] of [...recorders.entries()]) {
       try {
         const s = rec.getStats();
@@ -963,9 +1014,79 @@ function createCamRecorder(camId) {
     } catch (e) {
       console.log(`[reload] error: ${e.message}`);
     } finally {
+      lastReloadDoneAt = Date.now();
       reloading = false;
       if (!wasQr) qrReloading = false;
     }
+  }
+
+  // Tandai stall (sekali per gap): buffer segmen dipertahankan, decoder akan
+  // resync di keyframe pertama saat RTP kembali.
+  function markStall() {
+    if (!timerStarted) return;
+    if (stallStartedAt === null) stallStartedAt = lastRtpAt;
+    for (const [camId, rec] of recorders.entries()) {
+      try {
+        rec.onStreamStall();
+      } catch (e) {
+        console.log(`[retry:${camId}] stall reset error: ${e.message}`);
+      }
+    }
+  }
+
+  function finishStallGap() {
+    const wasStarted = timerStarted;
+    if (!wasStarted || stallStartedAt === null) return;
+    const gapMs = Math.max(0, Date.now() - stallStartedAt);
+    stallStartedAt = null;
+    if (reconnectTimer) {
+      clearTimeout(reconnectTimer);
+      reconnectTimer = null;
+    }
+    if (!recorders.size) return;
+    for (const [camId, rec] of recorders.entries()) {
+      try {
+        rec.addGapMs(gapMs);
+      } catch (_) {}
+    }
+    console.log(`[resume] RTP kembali setelah gap ${(gapMs / 1000).toFixed(1)}s`);
+  }
+
+  function scheduleReconnect(reason) {
+    if (stopping || authRequired) return;
+    markStall();
+    if (reconnectTimer) return;
+    const schedule = (delayMs) => {
+      reconnectTimer = setTimeout(() => {
+        reconnectTimer = null;
+        if (stopping || authRequired) return;
+        if (reloading || qrReloading) {
+          schedule(2000);
+          return;
+        }
+        const now = Date.now();
+        // Kalau RTP sudah masuk lagi, tidak perlu reload.
+        if (timerStarted && now - lastRtpAt < 2000) {
+          console.log(`[reconnect] RTP sudah aktif lagi, batal reload (${reason})`);
+          return;
+        }
+        // Beri halaman hasil reload sebelumnya waktu untuk connect dulu;
+        // jangan reload beruntun sebelum percobaan sebelumnya selesai.
+        const waitLeft = lastReloadDoneAt
+          ? RECONNECT_GRACE_MS - (now - lastReloadDoneAt)
+          : 0;
+        if (waitLeft > 0) {
+          schedule(waitLeft);
+          return;
+        }
+        console.log(`[reconnect] ${reason}`);
+        reloadPage(`reconnect: ${reason}`);
+      }, delayMs);
+      reconnectTimer.unref?.();
+    };
+    const sinceDone = lastReloadDoneAt ? Date.now() - lastReloadDoneAt : Infinity;
+    const minGap = Math.max(0, 5000 - sinceDone);
+    schedule(Math.max(RECONNECT_DEBOUNCE_MS, minGap));
   }
 
   async function checkAuth(forceQr = false, chatIdOverride = null) {
@@ -1096,8 +1217,16 @@ function createCamRecorder(camId) {
     recorders.get(camId).setSsrcs(videoSsrc, audioSsrc);
   });
 
+  await page.exposeFunction("__bardiStreamLost", (reason) => {
+    if (stopping || authRequired) return;
+    if (!timerStarted && recorders.size === 0) return;
+    console.log(`[stream] ${reason}`);
+    scheduleReconnect(reason);
+  });
+
   await page.exposeFunction("__bardiPushRtpBatch", (camId, items) => {
     if (stopping) return;
+    if (stallStartedAt !== null) finishStallGap();
     lastRtpAt = Date.now();
     if (!recorders.has(camId)) recorders.set(camId, createCamRecorder(camId));
     const rec = recorders.get(camId);
@@ -1264,14 +1393,21 @@ function createCamRecorder(camId) {
               batch.push([bufToB64(new Uint8Array(ev.data)), Date.now()]);
             }
           });
-          origAdd("close", () => window.__bardiLog(`${camId} DataChannel ${label} closed`));
+          origAdd("close", () => {
+            window.__bardiLog(`${camId} DataChannel ${label} closed`);
+            try { if (window.__bardiStreamLost) window.__bardiStreamLost(`${camId} DataChannel ${label} closed`); } catch (_) {}
+          });
           origAdd("error", () => window.__bardiLog(`${camId} DataChannel ${label} error`));
         }
         return dc;
       };
 
       pc.addEventListener("connectionstatechange", () => {
-        window.__bardiLog(`${camId} PC state: ${pc.connectionState}`);
+        const st = pc.connectionState;
+        window.__bardiLog(`${camId} PC state: ${st}`);
+        if (st === "failed" || st === "disconnected" || st === "closed") {
+          try { if (window.__bardiStreamLost) window.__bardiStreamLost(`${camId} PC state: ${st}`); } catch (_) {}
+        }
       });
       return pc;
     };
@@ -1354,6 +1490,7 @@ function createCamRecorder(camId) {
   console.log(`[nav] opening ${URL}`);
   await page.goto(URL, { waitUntil: "domcontentloaded", timeout: 60000 });
   lastReloadAt = Date.now();
+  lastReloadDoneAt = Date.now();
   lastRtpAt = Date.now();
   lastQrReloadAt = Date.now();
 
@@ -1416,9 +1553,10 @@ function createCamRecorder(camId) {
     keepAliveTimer.unref?.();
   }
 
-  // Watchdog: no RTP during startup -> reload to retry MQTT signaling.
-  // In loop mode, keep the segment buffer across reload instead of flushing a
-  // tiny partial file; the next keyframe continues the same 5-minute segment.
+  // Watchdog fallback: reload kalau tidak ada RTP selama RTP_WATCHDOG_MS.
+  // Event stream lost (DataChannel closed / PC failed) sudah menangani reconnect
+  // lebih cepat; watchdog cuma jaring pengaman. Buffer segmen dipertahankan
+  // supaya segmen tetap genap 5 menit dan tidak menghasilkan file kecil.
   const watchdog = setInterval(async () => {
     if (stopping || reloading || qrReloading || authRequired) return;
     const now = Date.now();
@@ -1428,15 +1566,13 @@ function createCamRecorder(camId) {
     } else if (now - lastReloadAt < RTP_WATCHDOG_MS) {
       return;
     }
+    // Beri waktu halaman selesai reload/connecting sebelum watchdog reload lagi.
+    if (lastReloadDoneAt && now - lastReloadDoneAt < RECONNECT_GRACE_MS) return;
     const quietSec = Math.round((now - (timerStarted ? lastRtpAt : lastReloadAt)) / 1000);
     if (timerStarted) {
-      for (const [camId, rec] of recorders.entries()) {
-        try {
-          rec.onStreamStall(now - lastRtpAt);
-          console.log(`[retry:${camId}] stream stall ${quietSec}s: lanjutkan segmen setelah reconnect`);
-        } catch (e) {
-          console.log(`[retry:${camId}] stall reset error: ${e.message}`);
-        }
+      markStall();
+      for (const [camId] of recorders.entries()) {
+        console.log(`[retry:${camId}] stream stall ${quietSec}s: lanjutkan segmen setelah reconnect`);
       }
     }
     await reloadPage(`no RTP for ${quietSec}s`);

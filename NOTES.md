@@ -137,6 +137,15 @@ pm2 logs bardi-recorder
 - `.env` saat ini: `RECORD_SEGMENT_SEC=300`, `MIN_SEGMENT_SEC=300`, `RTP_WATCHDOG_SEC=30`.
 - Test: mode loop `RECORD_SEGMENT_SEC=5` + `MIN_SEGMENT_SEC=300` membuang semua segmen pendek dan tidak menulis file; test `--test --duration 20` juga tidak menulis file; supervisor sudah di-restart dan 2 kamera streaming.
 
+## 5.5 Reconnect Cepat & Anti Race Nama File (23 Des 2026)
+- Event `DataChannel fmp4Stream closed` / `PC state: disconnected|failed|closed` dari page sekarang memanggil `__bardiStreamLost` → `scheduleReconnect` (debounce `RECONNECT_DEBOUNCE_SEC=2` detik) → reload langsung, tidak menunggu watchdog 30 detik.
+- `RECONNECT_GRACE_SEC=25`: setelah halaman selesai reload, minimal 5–25 detik sebelum boleh reload lagi (`lastReloadDoneAt`), mencegah loop reload beruntun sebelum percobaan sebelumnya sempat connect.
+- Watchdog `RTP_WATCHDOG_SEC=30` tetap ada sebagai jaring pengaman.
+- Gap stall dihitung dari stall pertama sampai RTP kembali (`stallStartedAt` → `[resume] RTP kembali setelah gap Ns`), dipakai untuk syarat minimal durasi segmen.
+- Buffer segmen dipertahankan melewati reconnect; reload hanya terjadi saat stream benar-benar putus.
+- Nama file segmen diklaim atomik via `claimSegmentFile()`: tulis temp unik `.jam-HH-MM-SS.<camId>.<pid>.part` lalu `linkSync` ke nama final; kalau bentrok (`EEXIST`) pakai `jam-HH-MM-SS-<camId>.mp4`, lalu `-2`, dst. Temp `.part` yatim > 1 jam dibersihkan `cleanupOldSegments`.
+- Konfigurasi `.env`: `RECONNECT_DEBOUNCE_SEC=2`, `RECONNECT_GRACE_SEC=25`.
+
 ## 6. Perintah Cepat
 Test 60 detik satu kamera (headless):
 ```bash

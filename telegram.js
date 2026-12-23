@@ -1,3 +1,5 @@
+const fs = require("fs");
+const path = require("path");
 const { loadEnv } = require("./config");
 
 loadEnv();
@@ -17,15 +19,15 @@ function hasTelegramConfig() {
   return Boolean(getToken());
 }
 
-function apiUrl(method) {
+function apiUrl(method, token = getToken()) {
   const base = (process.env.TELEGRAM_API_BASE || "https://api.telegram.org").replace(/\/+$/, "");
-  return `${base}/bot${getToken()}/${method}`;
+  return `${base}/bot${token}/${method}`;
 }
 
-async function telegramFetch(method, options = {}) {
-  if (!getToken()) return { ok: false, error: "TELEGRAM_BOT_TOKEN kosong" };
+async function telegramFetch(method, options = {}, token = getToken()) {
+  if (!token) return { ok: false, error: "telegram token kosong" };
   try {
-    const res = await fetch(apiUrl(method), {
+    const res = await fetch(apiUrl(method, token), {
       ...options,
       signal: options.signal || AbortSignal.timeout(45000),
     });
@@ -74,6 +76,34 @@ async function sendPhoto(chatId, photo, caption = "", options = {}) {
   }
 }
 
+async function sendDocument(chatId, documentPath, caption = "", options = {}) {
+  const token = options.token || getToken();
+  if (!token || !chatId) return { ok: false, error: "telegram belum dikonfigurasi" };
+  try {
+    const buf = fs.readFileSync(documentPath);
+    const form = new FormData();
+    form.append("chat_id", String(chatId));
+    if (caption) form.append("caption", String(caption).slice(0, 1024));
+    const filename = options.filename || path.basename(documentPath);
+    form.append(
+      "document",
+      new Blob([buf], { type: options.mimeType || "video/mp4" }),
+      filename
+    );
+    return telegramFetch(
+      "sendDocument",
+      {
+        method: "POST",
+        body: form,
+        signal: AbortSignal.timeout(options.timeoutMs || 120000),
+      },
+      token
+    );
+  } catch (e) {
+    return { ok: false, error: e.message };
+  }
+}
+
 async function getUpdates(offset = 0, timeoutSec = 30) {
   if (!getToken()) return { ok: false, error: "TELEGRAM_BOT_TOKEN kosong" };
   const params = new URLSearchParams({
@@ -102,5 +132,6 @@ module.exports = {
   primaryChatId,
   sendMessage,
   sendPhoto,
+  sendDocument,
   getUpdates,
 };

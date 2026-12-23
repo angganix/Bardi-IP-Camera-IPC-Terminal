@@ -119,6 +119,16 @@ pm2 logs bardi-recorder
 - Tidak ada proses recorder/Chrome/mock yang nyangkut.
 - `.chrome-profile` login valid tetap utuh; `.profiles/` belum dibuat (auto saat supervisor start >1 kamera).
 
+## 5.3 Arsip Telegram Sebelum Retensi (23 Des 2026)
+- Alur `retention.js`: file tertua dipilih → `rclone copyto` ke temp lokal → `sendDocument` ke `TELEGRAM_ARCHIVE_CHAT_ID` (MP4 utuh, bukan `sendVideo`) → catat manifest → `rclone deletefile` remote.
+- Jika arsip Telegram gagal, file **tidak dihapus** dari remote; retensi berhenti untuk remote itu sampai run berikutnya.
+- Manifest: `logs/telegram-archive.jsonl` (key `remote|path|size`, `message_id`, `file_id`, `file_unique_id`, `archived_at`, `deleted`). Dedupe mencegah kirim ulang kalau `deletefile` gagal.
+- Lock cron: `logs/retention.lock` (PID) mencegah dua proses retensi bersamaan.
+- Config `.env`: `TELEGRAM_ARCHIVE_ENABLED=true`, `TELEGRAM_ARCHIVE_CHAT_ID`, opsional `TELEGRAM_ARCHIVE_BOT_TOKEN`, `TELEGRAM_ARCHIVE_MAX_MB=49`, `TELEGRAM_ARCHIVE_MANIFEST`.
+- Test live: `sendDocument` ke channel arsip sukses (`message_id=9`, lalu `deleteMessage` OK); mock test sukses 1 file terarsip lalu terhapus remote, file berikutnya tetap ada; test gagal Telegram memastikan file remote tetap ada.
+- Chat arsip terverifikasi: channel `Grand Madani Archive` id `-1006039799032`.
+- Folder remote kosong tetap dibersihkan setelah retensi (hanya folder kosong, `rmdir`).
+
 ## 6. Perintah Cepat
 Test 60 detik satu kamera (headless):
 ```bash

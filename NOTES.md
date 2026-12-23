@@ -79,7 +79,7 @@ Catatan state teknis hasil forensik `https://ipc.bardi.co.id/playback` dan test 
 - `telegram.js` — `sendMessage`, `sendPhoto`, long-poll `getUpdates`.
 - `supervisor.js` — satu proses induk: polling bot Telegram + fork 1 `recorder.js` per kamera, auto-restart, kirim QR, command `/start`, `/stop`, `/status`, `/qr`, `/help`.
 - `uploader.js` — upload segmen selesai via `rclone moveto` (move/hapus lokal setelah sukses), retry, fallback file tetap lokal; CLI untuk retry file tertunda.
-- `retention.js` — retensi per remote: jika total > `STORAGE_HIGH_WATER_GB` (default 14) hapus file terlama sampai <= `STORAGE_TARGET_GB` (default 12); mendukung `--dry-run`, `--json`.
+- `retention.js` — retensi per remote: jika total > `STORAGE_HIGH_WATER_GB` (default 14) hapus file terlama sampai <= `STORAGE_TARGET_GB` (default 12); setelah itu auto-hapus **folder remote yang kosong** (pakai `rmdir`, aman—folder berisi file tidak disentuh); mendukung `--dry-run`, `--json`.
 - `ecosystem.config.js` — konfigurasi PM2 `bardi-recorder` (auto restart).
 - `.env.example` — template konfigurasi; salin ke `.env` lalu isi token/chat/remote.
 

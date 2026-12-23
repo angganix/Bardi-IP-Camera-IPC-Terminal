@@ -101,23 +101,58 @@ async function waitPendingUploads() {
 fs.mkdirSync(PROFILE_DIR, { recursive: true });
 fs.mkdirSync(OUT_DIR, { recursive: true });
 
-function timestamp() {
-  return new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
+function pad2(n) {
+  return String(n).padStart(2, "0");
+}
+
+function segmentStamp(date = new Date()) {
+  return {
+    dateDir: `${date.getFullYear()}-${pad2(date.getMonth() + 1)}-${pad2(date.getDate())}`,
+    fileName: `jam-${pad2(date.getHours())}-${pad2(date.getMinutes())}-${pad2(date.getSeconds())}.mp4`,
+  };
+}
+
+function metaPathFor(localPath) {
+  return path.join(path.dirname(localPath), `.${path.basename(localPath)}.json`);
+}
+
+function walkFiles(dir, out = []) {
+  if (!fs.existsSync(dir)) return out;
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) walkFiles(full, out);
+    else if (entry.isFile()) out.push(full);
+  }
+  return out;
+}
+
+function removeEmptySubdirs(dir) {
+  if (!fs.existsSync(dir)) return;
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    if (!entry.isDirectory()) continue;
+    const full = path.join(dir, entry.name);
+    removeEmptySubdirs(full);
+    try {
+      if (fs.readdirSync(full).length === 0) fs.rmdirSync(full);
+    } catch (_) {}
+  }
 }
 
 function cleanupOldSegments(dir, keepCount) {
-  const files = fs.readdirSync(dir)
+  const files = walkFiles(dir)
     .filter((f) => f.endsWith(".mp4") || f.endsWith(".hevc"))
-    .map((f) => ({ name: f, mtime: fs.statSync(path.join(dir, f)).mtimeMs }))
+    .map((f) => ({ path: f, name: path.relative(dir, f), mtime: fs.statSync(f).mtimeMs }))
     .sort((a, b) => a.mtime - b.mtime);
 
   while (files.length > keepCount) {
     const oldest = files.shift();
     try {
-      fs.unlinkSync(path.join(dir, oldest.name));
+      fs.unlinkSync(oldest.path);
+      try { fs.unlinkSync(metaPathFor(oldest.path)); } catch (_) {}
       console.log(`[loop] deleted old segment: ${oldest.name}`);
     } catch (_) {}
   }
+  removeEmptySubdirs(dir);
 }
 
 // ---------- RTP / HEVC helpers ----------
@@ -303,7 +338,7 @@ function createCamRecorder(camId) {
   let audioAnchor = Infinity;
   let lastFrameRtpTs = null;
   let elapsedTicks = 0;
-  let segmentStartTime = null;
+  let segmentStartStamp = null;
 
   let packets = 0;
   let videoPackets = 0;
@@ -353,7 +388,7 @@ function createCamRecorder(camId) {
       lastFrameRtpTs = f.ts;
     }
     f.rtpTicks = elapsedTicks;
-    if (segmentStartTime === null) segmentStartTime = timestamp();
+    if (segmentStartStamp === null) segmentStartStamp = segmentStamp();
     frames.push(f);
     logOnceRecording();
   }
@@ -493,7 +528,7 @@ function createCamRecorder(camId) {
     audioSamples += Math.floor(rtp.payload.length / 2);
   }
 
-  function muxSegment(segFrames, pcm, segAudioAnchor, segTime) {
+  function muxSegment(segFrames, pcm, segAudioAnchor, stamp) {
     if (segFrames.length === 0) return;
     let vps = savedVps, sps = savedSps, pps = savedPps;
     for (const f of segFrames) {
@@ -667,10 +702,22 @@ function createCamRecorder(camId) {
       }
 
       muxer.finalize();
-      const outPath = path.join(OUT_DIR, `bardi_${camId}_2k_${segTime}.mp4`);
+      const dayDir = path.join(OUT_DIR, stamp.dateDir);
+      fs.mkdirSync(dayDir, { recursive: true });
+      let outPath = path.join(dayDir, stamp.fileName);
+      if (fs.existsSync(outPath)) {
+        const base = stamp.fileName.replace(/\.mp4$/i, "");
+        outPath = path.join(dayDir, `${base}-${camId}.mp4`);
+      }
       const tmpPath = `${outPath}.part`;
       fs.writeFileSync(tmpPath, Buffer.from(target.buffer));
       fs.renameSync(tmpPath, outPath);
+      try {
+        fs.writeFileSync(
+          metaPathFor(outPath),
+          JSON.stringify({ camId, createdAt: new Date().toISOString() })
+        );
+      } catch (_) {}
       muxedSegments++;
       const sizeMb = (target.buffer.byteLength / 1024 / 1024).toFixed(2);
       const audioDur = hasAudio
@@ -694,7 +741,7 @@ function createCamRecorder(camId) {
       audioChunks = [];
       audioSamples = 0;
       audioAnchor = Infinity;
-      segmentStartTime = null;
+      segmentStartStamp = null;
       lastFrameRtpTs = null;
       elapsedTicks = 0;
       return;
@@ -706,12 +753,12 @@ function createCamRecorder(camId) {
     audioSamples = 0;
     const segAudioAnchor = audioAnchor;
     audioAnchor = Infinity;
-    const segTime = segmentStartTime || timestamp();
-    segmentStartTime = null;
+    const stamp = segmentStartStamp || segmentStamp();
+    segmentStartStamp = null;
     lastFrameRtpTs = null;
     elapsedTicks = 0;
     const pcm = segChunks.length ? Buffer.concat(segChunks) : null;
-    muxSegment(segFrames, pcm, segAudioAnchor, segTime);
+    muxSegment(segFrames, pcm, segAudioAnchor, stamp);
   }
 
   return {

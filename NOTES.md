@@ -104,6 +104,13 @@ pm2 logs bardi-recorder
 - Web app custom butuh public link (`rclone link`) atau MEGA SDK/proxy streaming; tidak bisa dari URL rclone upload biasa.
 - Retensi default: total >14 GB → hapus file terlama sampai <=12 GB (sekitar 3 GB). Ambang bisa diatur di `.env`.
 
+## 5.2 Struktur File Recording (23 Des 2026)
+- Lokal: `recordings/YYYY-MM-DD/jam-HH-MM-SS.mp4` (tanggal & jam waktu lokal server, WIB).
+- Metadata kamera untuk retry upload: sidecar tersembunyi `recordings/YYYY-MM-DD/.jam-HH-MM-SS.mp4.json` (berisi `camId`), otomatis dihapus setelah upload sukses.
+- Remote rclone per kamera: `<remote>:YYYY-MM-DD/jam-HH-MM-SS.mp4` (folder tanggal otomatis dibuat rclone saat `moveto`).
+- Uploader cron scan rekursif folder tanggal; cleanup segmen lama juga rekursif.
+- File lama di remote sudah dimigrasi ke folder `2026-12-23/` dengan nama `jam-HH-MM-SS.mp4` sesuai jam lokal.
+
 ## 5.1 State Deploy Saat Ini (23 Des 2026)
 - Kode lengkap; `rclone v1.60.1` terinstall; cron aktif (`uploader.js` tiap 5 menit, `retention.js` tiap 15 menit).
 - `.env` lokal ada tapi belum diisi token/chat/remote; `.env` di-ignore git.

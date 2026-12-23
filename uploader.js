@@ -39,7 +39,58 @@ function joinRemote(remote, relPath) {
   const base = String(remote).replace(/\/+$/, "");
   const rel = String(relPath || "").replace(/^\/+/, "");
   if (!base) return rel;
-  return rel ? `${base}/${rel}` : base;
+  if (!rel) return base;
+  return base.endsWith(":") ? `${base}${rel}` : `${base}/${rel}`;
+}
+
+function metaPathFor(localPath) {
+  return path.join(path.dirname(localPath), `.${path.basename(localPath)}.json`);
+}
+
+function remoteRelPath(localPath) {
+  const abs = path.resolve(localPath);
+  const rel = path.relative(OUT_DIR, abs);
+  if (rel && !rel.startsWith("..") && !path.isAbsolute(rel)) {
+    return rel.split(path.sep).join("/");
+  }
+  return path.basename(abs);
+}
+
+function walkFiles(dir, out = []) {
+  if (!fs.existsSync(dir)) return out;
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) walkFiles(full, out);
+    else if (entry.isFile()) out.push(full);
+  }
+  return out;
+}
+
+function removeEmptyDirs(dir) {
+  if (!fs.existsSync(dir)) return;
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    if (!entry.isDirectory()) continue;
+    const full = path.join(dir, entry.name);
+    removeEmptyDirs(full);
+    try {
+      if (fs.readdirSync(full).length === 0) fs.rmdirSync(full);
+    } catch (_) {}
+  }
+}
+
+function readCamId(localPath) {
+  try {
+    const raw = fs.readFileSync(metaPathFor(localPath), "utf8");
+    const meta = JSON.parse(raw);
+    if (meta && meta.camId) return String(meta.camId);
+  } catch (_) {}
+  const m = path.basename(localPath).match(/bardi_cam(\d+)_/);
+  if (m) return `cam${m[1]}`;
+  return `cam${camIndexFromId("")}`;
+}
+
+function removeMeta(localPath) {
+  try { fs.unlinkSync(metaPathFor(localPath)); } catch (_) {}
 }
 
 function runRclone(args, { timeoutMs = 10 * 60 * 1000 } = {}) {
@@ -83,8 +134,8 @@ async function uploadRecording(localPath, camId, log = console.log) {
     log(`[upload:${camId}] file tidak ditemukan: ${localPath}`);
     return { ok: false, error: "file tidak ditemukan" };
   }
-  const filename = path.basename(localPath);
-  const remoteDest = joinRemote(remoteBase, filename);
+  const relPath = remoteRelPath(localPath);
+  const remoteDest = joinRemote(remoteBase, relPath);
   const retries = Math.max(1, parseInt(process.env.RCLONE_UPLOAD_RETRIES || "3", 10) || 3);
   let lastErr = "";
   for (let attempt = 1; attempt <= retries; attempt++) {
@@ -105,7 +156,8 @@ async function uploadRecording(localPath, camId, log = console.log) {
       if (fs.existsSync(localPath)) {
         try { fs.unlinkSync(localPath); } catch (_) {}
       }
-      log(`[upload:${camId}] OK (move): ${filename} -> ${remoteDest}`);
+      removeMeta(localPath);
+      log(`[upload:${camId}] OK (move): ${relPath} -> ${remoteDest}`);
       return { ok: true, remoteDest };
     }
     lastErr = (res.stderr || res.stdout || `rc=${res.code}`).trim().slice(0, 500);
@@ -114,28 +166,28 @@ async function uploadRecording(localPath, camId, log = console.log) {
       await new Promise((r) => setTimeout(r, 5000 * attempt));
     }
   }
-  log(`[upload:${camId}] GAGAL upload ${filename}; file tetap di lokal untuk retry berikutnya`);
+  log(`[upload:${camId}] GAGAL upload ${relPath}; file tetap di lokal untuk retry berikutnya`);
   return { ok: false, error: lastErr };
 }
 
 async function uploadPendingLocal(log = console.log) {
   if (!fs.existsSync(OUT_DIR)) return { uploaded: 0, failed: 0, skipped: 0 };
-  const files = fs.readdirSync(OUT_DIR)
+  const files = walkFiles(OUT_DIR)
     .filter((f) => f.toLowerCase().endsWith(".mp4"))
     .sort();
   const summary = { uploaded: 0, failed: 0, skipped: 0 };
-  for (const f of files) {
-    const m = f.match(/bardi_cam(\d+)_/);
-    const camId = m ? `cam${m[1]}` : `cam${camIndexFromId("")}`;
+  for (const filePath of files) {
+    const camId = readCamId(filePath);
     if (!getRemoteForCam(camId)) {
       summary.skipped++;
       continue;
     }
-    const res = await uploadRecording(path.join(OUT_DIR, f), camId, log);
+    const res = await uploadRecording(filePath, camId, log);
     if (res.ok) summary.uploaded++;
     else if (res.skipped) summary.skipped++;
     else summary.failed++;
   }
+  removeEmptyDirs(OUT_DIR);
   return summary;
 }
 

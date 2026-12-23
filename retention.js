@@ -291,6 +291,7 @@ async function applyRetentionToRemote(remote, policy, { dryRun = false, log = co
       const res = await runRclone([
         "deletefile",
         target,
+        "--drive-use-trash=false",
         "--retries", "2",
         "--low-level-retries", "5",
         "--contimeout", "30s",

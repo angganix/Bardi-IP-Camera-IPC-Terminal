@@ -120,7 +120,7 @@ pm2 logs bardi-recorder
 - `.chrome-profile` login valid tetap utuh; `.profiles/` belum dibuat (auto saat supervisor start >1 kamera).
 
 ## 5.3 Arsip Telegram Sebelum Retensi (23 Des 2026)
-- Alur `retention.js`: file tertua dipilih → `rclone copyto` ke temp lokal → `sendDocument` ke `TELEGRAM_ARCHIVE_CHAT_ID` (MP4 utuh, bukan `sendVideo`) → catat manifest → `rclone deletefile` remote.
+- Alur `retention.js`: file tertua dipilih → `rclone copyto` ke temp lokal → `sendDocument` ke `TELEGRAM_ARCHIVE_CHAT_ID` (MP4 utuh, bukan `sendVideo`) → catat manifest → `rclone deletefile --drive-use-trash=false` remote (hapus permanen, tidak masuk trash Google Drive).
 - Jika arsip Telegram gagal, file **tidak dihapus** dari remote; retensi berhenti untuk remote itu sampai run berikutnya.
 - Manifest: `logs/telegram-archive.jsonl` (key `remote|path|size`, `message_id`, `file_id`, `file_unique_id`, `archived_at`, `deleted`). Dedupe mencegah kirim ulang kalau `deletefile` gagal.
 - Lock cron: `logs/retention.lock` (PID) mencegah dua proses retensi bersamaan.

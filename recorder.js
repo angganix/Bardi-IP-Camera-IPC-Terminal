@@ -27,6 +27,8 @@ const useHeadless = args.includes("--headless");
 const durationArgIdx = args.indexOf("--duration");
 const durationSec = durationArgIdx !== -1 ? parseInt(args[durationArgIdx + 1], 10) : (isTest ? 60 : 0);
 const segmentSec = Math.min(300, Math.max(5, envNumber("RECORD_SEGMENT_SEC", 300))); // max 5 menit
+const MIN_SEGMENT_SEC = Math.max(0, envNumber("MIN_SEGMENT_SEC", segmentSec));
+const RTP_WATCHDOG_MS = Math.max(20000, envNumber("RTP_WATCHDOG_SEC", 30) * 1000);
 const maxSegments = envNumber("MAX_LOCAL_SEGMENTS", 288);
 const ENABLE_UPLOAD = envBool("ENABLE_RCLONE_UPLOAD", true) && (!isTest || envBool("UPLOAD_IN_TEST", false));
 const ENABLE_QR = envBool("BARDI_ENABLE_TELEGRAM_QR", true);
@@ -339,6 +341,9 @@ function createCamRecorder(camId) {
   let lastFrameRtpTs = null;
   let elapsedTicks = 0;
   let segmentStartStamp = null;
+  let resyncNextFrame = false;
+  let resyncAudio = false;
+  let stallGapsMs = 0;
 
   let packets = 0;
   let videoPackets = 0;
@@ -366,6 +371,11 @@ function createCamRecorder(camId) {
       return;
     }
     if (f.key) needKey = false;
+
+    if (resyncNextFrame) {
+      resyncNextFrame = false;
+      lastFrameRtpTs = f.ts;
+    }
 
     if (!isTest && frames.length > 0) {
       let delta = 0;
@@ -504,6 +514,18 @@ function createCamRecorder(camId) {
   }
 
   function handleAudioPacket(rtp, arrival) {
+    if (resyncAudio) {
+      resyncAudio = false;
+      audioSeq = rtp.seq;
+      const anchor = arrival - (audioSamples / SAMPLE_RATE) * 1000;
+      if (anchor < audioAnchor) audioAnchor = anchor;
+      audioChunks.push(Buffer.from(rtp.payload));
+      audioSamples += Math.floor(rtp.payload.length / 2);
+      audioPackets++;
+      packets++;
+      bytesReceived += rtp.payload.length;
+      return;
+    }
     if (audioSeq !== null) {
       const d = (rtp.seq - audioSeq) & 0xffff;
       if (d === 0) return;
@@ -586,6 +608,12 @@ function createCamRecorder(camId) {
     const lastTiming = timing[timing.length - 1];
     const videoDurationUs = lastTiming ? lastTiming.ptsUs + lastTiming.durUs : 0;
     const videoDurationSec = videoDurationUs / 1e6;
+    const coveredSec = videoDurationSec + stallGapsMs / 1000;
+    stallGapsMs = 0;
+    if (!isTest && coveredSec < Math.max(0, MIN_SEGMENT_SEC - 2)) {
+      console.log(`[skip:${camId}] segmen terlalu pendek (${coveredSec.toFixed(3)}s < ${MIN_SEGMENT_SEC}s), buang`);
+      return null;
+    }
     let vAnchor = Infinity;
     for (const f of segFrames) {
       const a = f.arrival - (f.rtpTicks / VIDEO_CLOCK) * 1000;
@@ -796,6 +824,19 @@ function createCamRecorder(camId) {
     closeAndRemux() {
       finishFrame();
       flushSegment();
+    },
+    onStreamStall(gapMs = 0) {
+      // Keep the current segment buffer across page reload/reconnect so the
+      // segment still reaches its full length instead of emitting a tiny file.
+      stallGapsMs += Math.max(0, Number(gapMs) || 0);
+      curFrame = null;
+      fu = null;
+      pendingParams = [];
+      needKey = true;
+      videoSeq = null;
+      audioSeq = null;
+      resyncNextFrame = true;
+      resyncAudio = true;
     },
   };
 }
@@ -1376,19 +1417,27 @@ function createCamRecorder(camId) {
   }
 
   // Watchdog: no RTP during startup -> reload to retry MQTT signaling.
-  // In loop mode, also reload if an active stream stalls for 18s.
+  // In loop mode, keep the segment buffer across reload instead of flushing a
+  // tiny partial file; the next keyframe continues the same 5-minute segment.
   const watchdog = setInterval(async () => {
     if (stopping || reloading || qrReloading || authRequired) return;
     const now = Date.now();
     if (timerStarted) {
       if (durationSec > 0) return;
-      if (now - lastRtpAt < 18000) return;
-    } else if (now - lastReloadAt < 18000) {
+      if (now - lastRtpAt < RTP_WATCHDOG_MS) return;
+    } else if (now - lastReloadAt < RTP_WATCHDOG_MS) {
       return;
     }
     const quietSec = Math.round((now - (timerStarted ? lastRtpAt : lastReloadAt)) / 1000);
     if (timerStarted) {
-      flushAndClearRecorders("retry");
+      for (const [camId, rec] of recorders.entries()) {
+        try {
+          rec.onStreamStall(now - lastRtpAt);
+          console.log(`[retry:${camId}] stream stall ${quietSec}s: lanjutkan segmen setelah reconnect`);
+        } catch (e) {
+          console.log(`[retry:${camId}] stall reset error: ${e.message}`);
+        }
+      }
     }
     await reloadPage(`no RTP for ${quietSec}s`);
   }, 2000);

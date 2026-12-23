@@ -129,6 +129,14 @@ pm2 logs bardi-recorder
 - Chat arsip terverifikasi: channel `Grand Madani Archive` id `-1006039799032`.
 - Folder remote kosong tetap dibersihkan setelah retensi (hanya folder kosong, `rmdir`).
 
+## 5.4 Anti Segmen Kecil (23 Des 2026)
+- Watchdog stream stall tidak lagi flush segmen parsial. Buffer segmen dipertahankan melewati reload/reconnect (`onStreamStall`), resync RTP (`videoSeq/audioSeq`), lanjut dari keyframe berikutnya; gap stall dicatat sebagai `stallGapsMs`.
+- Segmen yang terlalu pendek dibuang (`MIN_SEGMENT_SEC`, default 300 dtk = `RECORD_SEGMENT_SEC`; toleransi 2 dtk) kecuali saat `--test`/stop manual.
+- `RTP_WATCHDOG_SEC` default 30 dtk (sebelumnya hardcoded 18 dtk).
+- Log `[skip:camX] segmen terlalu pendek ...` = file parsial dibuang, tidak di-upload.
+- `.env` saat ini: `RECORD_SEGMENT_SEC=300`, `MIN_SEGMENT_SEC=300`, `RTP_WATCHDOG_SEC=30`.
+- Test: mode loop `RECORD_SEGMENT_SEC=5` + `MIN_SEGMENT_SEC=300` membuang semua segmen pendek dan tidak menulis file; test `--test --duration 20` juga tidak menulis file; supervisor sudah di-restart dan 2 kamera streaming.
+
 ## 6. Perintah Cepat
 Test 60 detik satu kamera (headless):
 ```bash

@@ -145,6 +145,8 @@ pm2 logs bardi-recorder
 - Buffer segmen dipertahankan melewati reconnect; reload hanya terjadi saat stream benar-benar putus.
 - Nama file segmen diklaim atomik via `claimSegmentFile()`: tulis temp unik `.jam-HH-MM-SS.<camId>.<pid>.part` lalu `linkSync` ke nama final; kalau bentrok (`EEXIST`) pakai `jam-HH-MM-SS-<camId>.mp4`, lalu `-2`, dst. Temp `.part` yatim > 1 jam dibersihkan `cleanupOldSegments`.
 - Konfigurasi `.env`: `RECONNECT_DEBOUNCE_SEC=2`, `RECONNECT_GRACE_SEC=25`.
+- Upload lock: `uploadRecording()` membuat lock `.jam-HH-MM-SS.mp4.json.lock` (`wx`) sebelum upload dan menghapusnya di `finally`; mencegah race antara upload di proses recorder dan cron `uploader.js` (sebelumnya keduanya upload file yang sama → error md5/source tidak ada di log, meski file tetap terupload). Lock basi > 15 menit dibersihkan otomatis; `UPLOAD_LOCK_WAIT_SEC` default 30 detik.
+- Verifikasi live 23:39 WIB: stream putus `23:39:12` → `[stream] cam1 DataChannel fmp4Stream closed` → `[reconnect]` 2 dtk → `[reload] reconnect:` → connected `23:39:33` → `[resume] RTP kembali setelah gap 23.5s` (sebelumnya gap 50–100 dtk). Segmen 5 menit berikutnya tetap penuh (300–302 dtk) dan ter-upload; nama bentrok `-cam0`/`-cam1` berjalan tanpa kehilangan file.
 
 ## 6. Perintah Cepat
 Test 60 detik satu kamera (headless):

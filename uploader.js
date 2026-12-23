@@ -93,6 +93,40 @@ function removeMeta(localPath) {
   try { fs.unlinkSync(metaPathFor(localPath)); } catch (_) {}
 }
 
+const UPLOAD_LOCK_STALE_MS = 15 * 60 * 1000;
+
+function lockPathFor(localPath) {
+  return `${metaPathFor(localPath)}.lock`;
+}
+
+function acquireUploadLock(localPath) {
+  const lockPath = lockPathFor(localPath);
+  try {
+    const fd = fs.openSync(lockPath, "wx");
+    fs.writeSync(fd, JSON.stringify({ pid: process.pid, at: new Date().toISOString() }));
+    fs.closeSync(fd);
+    return true;
+  } catch (e) {
+    if (e.code !== "EEXIST") return true;
+    try {
+      const st = fs.statSync(lockPath);
+      if (Date.now() - st.mtimeMs > UPLOAD_LOCK_STALE_MS) {
+        fs.unlinkSync(lockPath);
+        return acquireUploadLock(localPath);
+      }
+    } catch (_) {}
+    return false;
+  }
+}
+
+function releaseUploadLock(localPath) {
+  try { fs.unlinkSync(lockPathFor(localPath)); } catch (_) {}
+}
+
+function sleep(ms) {
+  return new Promise((r) => setTimeout(r, ms));
+}
+
 function runRclone(args, { timeoutMs = 10 * 60 * 1000 } = {}) {
   return new Promise((resolve) => {
     let stdout = "";
@@ -134,40 +168,74 @@ async function uploadRecording(localPath, camId, log = console.log) {
     log(`[upload:${camId}] file tidak ditemukan: ${localPath}`);
     return { ok: false, error: "file tidak ditemukan" };
   }
-  const relPath = remoteRelPath(localPath);
-  const remoteDest = joinRemote(remoteBase, relPath);
-  const retries = Math.max(1, parseInt(process.env.RCLONE_UPLOAD_RETRIES || "3", 10) || 3);
-  let lastErr = "";
-  for (let attempt = 1; attempt <= retries; attempt++) {
-    log(`[upload:${camId}] -> ${remoteDest} (attempt ${attempt}/${retries})`);
-    const res = await runRclone([
-      "moveto",
-      localPath,
-      remoteDest,
-      "--retries", "2",
-      "--low-level-retries", "5",
-      "--contimeout", "30s",
-      "--timeout", "5m",
-      "--stats-one-line",
-      "--stats", "30s",
-    ]);
-    if (res.ok) {
-      // rclone moveto should already remove the local source. Verify.
-      if (fs.existsSync(localPath)) {
-        try { fs.unlinkSync(localPath); } catch (_) {}
-      }
+  // Cegah dua proses (recorder + cron uploader.js) mengupload file yang sama.
+  const lockDeadline = Date.now() + Math.max(0, parseInt(process.env.UPLOAD_LOCK_WAIT_SEC || "30", 10) || 30) * 1000;
+  while (!acquireUploadLock(localPath)) {
+    if (!fs.existsSync(localPath)) {
+      log(`[upload:${camId}] ${path.basename(localPath)} sudah diproses proses lain`);
       removeMeta(localPath);
-      log(`[upload:${camId}] OK (move): ${relPath} -> ${remoteDest}`);
-      return { ok: true, remoteDest };
+      return { ok: true, alreadyUploaded: true };
     }
-    lastErr = (res.stderr || res.stdout || `rc=${res.code}`).trim().slice(0, 500);
-    log(`[upload:${camId}] gagal attempt ${attempt}: ${lastErr}`);
-    if (attempt < retries) {
-      await new Promise((r) => setTimeout(r, 5000 * attempt));
+    if (Date.now() > lockDeadline) {
+      log(`[upload:${camId}] ${path.basename(localPath)} sedang diupload proses lain; dilewati`);
+      return { ok: false, skipped: true, error: "sedang diupload proses lain" };
     }
+    await sleep(500);
   }
-  log(`[upload:${camId}] GAGAL upload ${relPath}; file tetap di lokal untuk retry berikutnya`);
-  return { ok: false, error: lastErr };
+  try {
+    if (!fs.existsSync(localPath)) {
+      log(`[upload:${camId}] ${path.basename(localPath)} sudah diproses proses lain`);
+      removeMeta(localPath);
+      return { ok: true, alreadyUploaded: true };
+    }
+    const relPath = remoteRelPath(localPath);
+    const remoteDest = joinRemote(remoteBase, relPath);
+    const retries = Math.max(1, parseInt(process.env.RCLONE_UPLOAD_RETRIES || "3", 10) || 3);
+    let lastErr = "";
+    for (let attempt = 1; attempt <= retries; attempt++) {
+      if (!fs.existsSync(localPath)) {
+        log(`[upload:${camId}] ${path.basename(localPath)} sudah diproses proses lain`);
+        removeMeta(localPath);
+        return { ok: true, alreadyUploaded: true };
+      }
+      log(`[upload:${camId}] -> ${remoteDest} (attempt ${attempt}/${retries})`);
+      const res = await runRclone([
+        "moveto",
+        localPath,
+        remoteDest,
+        "--retries", "2",
+        "--low-level-retries", "5",
+        "--contimeout", "30s",
+        "--timeout", "5m",
+        "--stats-one-line",
+        "--stats", "30s",
+      ]);
+      if (res.ok) {
+        // rclone moveto should already remove the local source. Verify.
+        if (fs.existsSync(localPath)) {
+          try { fs.unlinkSync(localPath); } catch (_) {}
+        }
+        removeMeta(localPath);
+        log(`[upload:${camId}] OK (move): ${relPath} -> ${remoteDest}`);
+        return { ok: true, remoteDest };
+      }
+      if (!fs.existsSync(localPath)) {
+        // File dihapus proses lain saat upload -> anggap sudah terupload.
+        log(`[upload:${camId}] ${path.basename(localPath)} sudah diproses proses lain`);
+        removeMeta(localPath);
+        return { ok: true, alreadyUploaded: true };
+      }
+      lastErr = (res.stderr || res.stdout || `rc=${res.code}`).trim().slice(0, 500);
+      log(`[upload:${camId}] gagal attempt ${attempt}: ${lastErr}`);
+      if (attempt < retries) {
+        await sleep(5000 * attempt);
+      }
+    }
+    log(`[upload:${camId}] GAGAL upload ${relPath}; file tetap di lokal untuk retry berikutnya`);
+    return { ok: false, error: lastErr };
+  } finally {
+    releaseUploadLock(localPath);
+  }
 }
 
 async function uploadPendingLocal(log = console.log) {
